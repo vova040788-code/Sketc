@@ -1,0 +1,449 @@
+const char* WIFI_SSID = "Taptygin";
+const char* WIFI_PASS = "0407vova";
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <EEPROM.h>
+
+// ================= ПИНЫ =================
+#define PIN_HEATER  5   // D1 - реле РАЗГОН
+#define PIN_BODYVLV 4   // D2 - клапан ТЕЛА (Н.О.)
+#define PIN_ONEWIRE 14  // D5 - DS18B20
+#define PIN_BUZZER  12  // D6 - пищалка
+#define PIN_STOP    13  // D7 - реле СТОП/ПАУЗА
+#define PIN_WATER   15  // D8 - клапан ВОДЫ (Н.Р.)
+
+// Если модули реле срабатывают от LOW - поставьте true
+const bool RELAY_ACTIVE_LOW = false;
+inline void relayWrite(uint8_t pin, bool on) {
+  digitalWrite(pin, ((on ^ RELAY_ACTIVE_LOW) ? HIGH : LOW));
+}
+
+// ================= WiFi =================
+const char* WIFI_SSID = "Ваша_Сеть";
+const char* WIFI_PASS = "Ваш_Пароль";
+const char* AP_SSID   = "Rektifikator";
+const char* AP_PASS   = "12345678";
+
+// ================= Режимы =================
+enum Mode { M_STOP = 0, M_RAMP, M_STAB, M_READY, M_HEADS, M_BODY, M_STOPPED };
+const char* MODE_NAME[] = { "СТОП", "РАЗГОН", "СТАБИЛИЗАЦИЯ",
+                            "ГОТОВ К ОТБОРУ", "ОТБОР ГОЛОВ", "ОТБОР ТЕЛА",
+                            "СТОП - НАЖМИТЕ СБРОС" };
+const char* STOP_REASON[] = { "", "Превышение ТСА", "Конец процесса по кубу",
+                              "Аварийный стоп" };
+
+// ================= Конфиг (EEPROM) =================
+struct Config {
+  uint32_t magic;
+  float rampCubeSp;   // разгон: греть куб до, °C
+  float stabTimeSec;  // стабилизация: время постоянства царги, с
+  float stabTol;      // стабилизация: допуск разброса, °C
+  float bodySp;       // отбор тела: уставка по царге, °C
+  float bodyHyst;     // отбор тела: гистерезис, °C
+  float stopTcaSp;    // стоп/пауза при ТСА выше, °C
+  float endCubeSp;    // завершение процесса по кубу, °C
+  float waterOn;      // вода вкл при ТСА выше, °C
+  float waterOff;     // вода выкл при ТСА ниже, °C
+};
+Config cfg;
+const uint32_t CFG_MAGIC = 0x52454332;
+
+// ================= Датчики =================
+OneWire oneWire(PIN_ONEWIRE);
+DallasTemperature ds(&oneWire);
+float tCube = 20, tTsarga = 20, tTca = 20;
+bool okCube = false, okTsarga = false, okTca = false;
+
+// ================= Состояние =================
+Mode mode = M_STOP;
+uint8_t stopReason = 0;
+bool stopLatch = false;    // защёлка реле СТОП
+bool heaterOn = false, bodyValveOpen = false, waterOn = false;
+unsigned long readyBeepAt = 0;
+
+ESP8266WebServer server(80);
+unsigned long tSense = 0, tLogic = 0;
+
+// ================= Конфигурация =================
+void cfgDefaults() {
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.magic      = CFG_MAGIC;
+  cfg.rampCubeSp = 88.0;
+  cfg.stabTimeSec = 600;   // 10 минут стабильной царги
+  cfg.stabTol    = 0.15;
+  cfg.bodySp     = 78.3;
+  cfg.bodyHyst   = 0.30;
+  cfg.stopTcaSp  = 78.8;
+  cfg.endCubeSp  = 96.0;
+  cfg.waterOn    = 40.0;
+  cfg.waterOff   = 30.0;
+}
+void cfgSave() { cfg.magic = CFG_MAGIC; EEPROM.put(0, cfg); EEPROM.commit(); }
+void cfgLoad() { EEPROM.get(0, cfg); if (cfg.magic != CFG_MAGIC) { cfgDefaults(); cfgSave(); } }
+
+// ================= Датчики =================
+bool validT(float t) { return t > -50 && t < 150 && fabs(t - 85.0) > 0.01; }
+
+void readSensors() {
+  ds.requestTemperatures();
+  float t;
+  t = ds.getTempCByIndex(0); okCube   = validT(t); if (okCube)   tCube   = t;
+  t = ds.getTempCByIndex(1); okTsarga = validT(t); if (okTsarga) tTsarga = t;
+  t = ds.getTempCByIndex(2); okTca    = validT(t); if (okTca)    tTca    = t;
+}
+
+// ================= Буфер стабильности царги =================
+const int STAB_N = 300;                 // до 600 с при шаге 2 с
+float sBuf[STAB_N];
+int   sIdx = 0, sCnt = 0;
+unsigned long sLast = 0;
+
+void stabReset() { sIdx = 0; sCnt = 0; }
+
+void stabPush() {
+  if (millis() - sLast < 2000) return;
+  sLast = millis();
+  sBuf[sIdx] = tTsarga;
+  sIdx = (sIdx + 1) % STAB_N;
+  if (sCnt < STAB_N) sCnt++;
+}
+
+bool tsargaStable() {
+  int need = (int)(cfg.stabTimeSec / 2);
+  if (need < 1) need = 1;
+  if (need > STAB_N) need = STAB_N;
+  if (sCnt < need) return false;
+  float mn = 999, mx = -999;
+  for (int i = 0; i < need; i++) {
+    float v = sBuf[(sIdx - 1 - i + STAB_N) % STAB_N];
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+  }
+  return (mx - mn) <= cfg.stabTol;
+}
+
+// ================= Пищалка =================
+int beepLeft = 0; bool bSt = false; unsigned long tB = 0;
+void beep(int n) { beepLeft = n * 2; }
+void buzzerTick() {
+  if (beepLeft <= 0) { digitalWrite(PIN_BUZZER, LOW); return; }
+  if (millis() - tB >= 200) {
+    tB = millis(); bSt = !bSt;
+    digitalWrite(PIN_BUZZER, bSt ? HIGH : LOW);
+    if (!bSt) beepLeft--;
+  }
+}
+
+// ================= Логика =================
+void triggerStop(uint8_t reason) {
+  stopLatch = true;
+  stopReason = reason;
+  mode = M_STOPPED;
+  beep(10);
+}
+
+void logic() {
+  // Контроль стопа - в любом рабочем режиме
+  if (!stopLatch) {
+    if (okTca && tTca >= cfg.stopTcaSp) triggerStop(1);
+    else if (okCube && tCube >= cfg.endCubeSp &&
+             (mode == M_HEADS || mode == M_BODY)) triggerStop(2);
+  }
+
+  switch (mode) {
+    case M_RAMP:
+      heaterOn = true;
+      bodyValveOpen = false;
+      if (okCube && tCube >= cfg.rampCubeSp) {
+        heaterOn = false;
+        mode = M_STAB;
+        stabReset();
+      }
+      break;
+
+    case M_STAB:
+      heaterOn = false;                    // работа на себя
+      bodyValveOpen = false;
+      if (okTsarga) stabPush();
+      if (tsargaStable()) {                // царга устоялась
+        mode = M_READY;
+        readyBeepAt = millis();
+        beep(3);
+      }
+      break;
+
+    case M_READY:                          // ждём, пока оператор откроет отбор
+      heaterOn = false;
+      bodyValveOpen = false;
+      if (millis() - readyBeepAt > 15000) { readyBeepAt = millis(); beep(2); }
+      break;
+
+    case M_HEADS:                          // отбор голов: клапан открыт
+      heaterOn = false;
+      bodyValveOpen = true;
+      break;
+
+    case M_BODY:                           // отбор тела: по царге с гистерезисом
+      heaterOn = false;
+      if (tTsarga >= cfg.bodySp)               bodyValveOpen = false; // закрыть
+      else if (tTsarga <= cfg.bodySp - cfg.bodyHyst) bodyValveOpen = true;  // открыть
+      break;
+
+    case M_STOP:
+    case M_STOPPED:
+      heaterOn = false;
+      bodyValveOpen = false;
+      break;
+  }
+
+  // Вода - глобально по ТСА с двумя уставками (и в стопе, пока горячо)
+  if (okTca) {
+    if (tTca >= cfg.waterOn)  waterOn = true;
+    if (tTca <= cfg.waterOff) waterOn = false;
+  }
+}
+
+void applyOutputs() {
+  relayWrite(PIN_HEATER,  heaterOn && !stopLatch);
+  relayWrite(PIN_STOP,    stopLatch);
+  relayWrite(PIN_BODYVLV, !bodyValveOpen);  // Н.О.: подали питание = ЗАКРЫТ
+  relayWrite(PIN_WATER,   waterOn);         // Н.Р.: подали питание = ОТКРЫТ
+}
+
+// ================= Веб-интерфейс =================
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ректификационная колонна</title>
+<style>
+body{font-family:Arial,Helvetica,sans-serif;background:#eef2f5;margin:0;padding:6px}
+.card{background:#fff;border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,.18);padding:10px;margin:8px auto;max-width:560px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;text-align:center}
+.grid>div{background:#f6f9fc;border-radius:8px;padding:8px 4px}
+.big{font-size:24px;font-weight:bold}
+button{border:0;border-radius:8px;color:#fff;padding:10px 12px;margin:3px;font-size:15px;cursor:pointer}
+.b-g{background:#2e7d32}.b-y{background:#f9a825;color:#333}.b-r{background:#c62828}.b-b{background:#1565c0}
+input{width:90px}td{padding:3px 6px}
+#banner{display:none;background:#ffeb3b;border:2px solid #f9a825;border-radius:8px;padding:10px;font-weight:bold;text-align:center;margin:8px auto;max-width:560px}
+#stopb{display:none;background:#c62828;color:#fff;border-radius:8px;padding:10px;font-weight:bold;text-align:center;margin:8px auto;max-width:560px}
+@media(max-width:420px){.big{font-size:20px}button{padding:8px 6px;font-size:13px}}
+</style></head><body>
+
+<div id="stopb"></div>
+<div id="banner">Работа на себя окончена!<br>Откройте кран отбора и перейдите к ОТБОРУ ГОЛОВ</div>
+
+<div class="card" style="text-align:center">
+<svg viewBox="0 0 360 430" width="100%" style="max-width:360px">
+  <line id="wLine" x1="15" y1="30" x2="110" y2="30" stroke="#bbb" stroke-width="5" stroke-linecap="round"/>
+  <line id="wLine2" x1="200" y1="30" x2="290" y2="30" stroke="#bbb" stroke-width="5" stroke-linecap="round"/>
+  <text x="15" y="18" font-size="11" fill="#1565c0">вода</text>
+  <circle id="stopLamp" cx="330" cy="30" r="10" fill="#ccc"/>
+  <text x="330" y="52" text-anchor="middle" font-size="10" fill="#555">СТОП</text>
+
+  <rect x="110" y="18" width="90" height="50" rx="6" fill="#dcecfb" stroke="#456" stroke-width="2"/>
+  <text x="155" y="36" text-anchor="middle" font-size="12" fill="#345">ТСА</text>
+  <text x="155" y="58" text-anchor="middle" font-size="16" font-weight="bold" id="sTca">--</text>
+
+  <rect x="158" y="68" width="44" height="212" fill="#eef7ee" stroke="#456" stroke-width="2"/>
+  <line x1="158" y1="100" x2="202" y2="100" stroke="#9ab"/><line x1="158" y1="130" x2="202" y2="130" stroke="#9ab"/>
+  <line x1="158" y1="160" x2="202" y2="160" stroke="#9ab"/><line x1="158" y1="190" x2="202" y2="190" stroke="#9ab"/>
+  <line x1="158" y1="220" x2="202" y2="220" stroke="#9ab"/><line x1="158" y1="250" x2="202" y2="250" stroke="#9ab"/>
+  <circle cx="150" cy="150" r="4" fill="#456"/>
+  <text x="120" y="145" text-anchor="end" font-size="11" fill="#678">царга</text>
+  <text x="120" y="162" text-anchor="end" font-size="14" font-weight="bold" id="sTs">--</text>
+
+  <line x1="202" y1="195" x2="250" y2="195" stroke="#456" stroke-width="3"/>
+  <rect id="vDot" x="250" y="185" width="34" height="20" rx="4" fill="#c62828" stroke="#456" stroke-width="2"/>
+  <text x="267" y="199" text-anchor="middle" font-size="10" fill="#fff">клапан</text>
+  <text x="267" y="222" text-anchor="middle" font-size="11" fill="#456" id="vTxt">закрыт</text>
+
+  <path d="M95 280 Q95 272 103 272 H257 Q265 272 265 280 V365 Q265 378 250 378 H110 Q95 378 95 365 Z"
+        fill="#fdeed8" stroke="#456" stroke-width="2"/>
+  <text x="180" y="296" text-anchor="middle" font-size="13" fill="#345">КУБ</text>
+  <text x="180" y="320" text-anchor="middle" font-size="18" font-weight="bold" id="sCube">--</text>
+
+  <path id="heatEl" d="M115 352 L125 344 L140 360 L155 344 L170 360 L185 344 L200 360 L215 344 L230 360 L245 352"
+        fill="none" stroke="#999" stroke-width="4" stroke-linecap="round"/>
+  <text x="180" y="372" text-anchor="middle" font-size="10" fill="#678" id="hTxt">нагрев выкл</text>
+</svg>
+</div>
+
+<div class="card"><div class="grid">
+<div>Куб, °C<div class="big" id="tCube">--</div></div>
+<div>Царга, °C<div class="big" id="tTs">--</div></div>
+<div>ТСА, °C<div class="big" id="tTca">--</div></div>
+</div>
+<div style="text-align:center;margin-top:8px">
+Режим: <b id="mode">--</b><br>
+Нагрев: <b id="pwr">--</b> &nbsp; Клапан тела: <b id="vlv">--</b><br>
+Вода: <b id="wtr">--</b> &nbsp; Реле СТОП: <b id="stp">--</b>
+</div></div>
+
+<div class="card" style="text-align:center">
+<button class="b-y" onclick="cmd('ramp')">Разгон</button>
+<button class="b-g" onclick="cmd('stab')">Стабилизация</button>
+<button class="b-g" onclick="cmd('heads')">Отбор голов</button>
+<button class="b-g" onclick="cmd('body')">Отбор тела</button><br>
+<button class="b-y" onclick="cmd('stop')">Стоп</button>
+<button class="b-b" onclick="cmd('reset')">Сброс стопа</button>
+<button class="b-r" onclick="cmd('estop')">АВАРИЙНЫЙ СТОП</button>
+</div>
+
+<div class="card"><details><summary>Настройки</summary>
+<form action="/set" method="get">
+<table>
+<tr><td>Разгон: куб до, °C</td><td><input name="rampCubeSp" id="i1"></td></tr>
+<tr><td>Стабилизация: время, с</td><td><input name="stabTimeSec" id="i2"></td></tr>
+<tr><td>Стабилизация: допуск, °C</td><td><input name="stabTol" id="i3"></td></tr>
+<tr><td>Тело: уставка по царге, °C</td><td><input name="bodySp" id="i4"></td></tr>
+<tr><td>Тело: гистерезис, °C</td><td><input name="bodyHyst" id="i5"></td></tr>
+<tr><td>Стоп по ТСА при, °C</td><td><input name="stopTcaSp" id="i6"></td></tr>
+<tr><td>Конец процесса по кубу, °C</td><td><input name="endCubeSp" id="i7"></td></tr>
+<tr><td>Вода вкл при ТСА, °C</td><td><input name="waterOn" id="i8"></td></tr>
+<tr><td>Вода выкл при ТСА, °C</td><td><input name="waterOff" id="i9"></td></tr>
+</table>
+<button class="b-g" type="submit">Сохранить</button>
+</form></details></div>
+
+<script>
+function cmd(a){fetch('/cmd?do='+a).then(load)}
+function beepFreq(){try{
+  var c=new (window.AudioContext||window.webkitAudioContext)();
+  var o=c.createOscillator(),g=c.createGain();
+  o.connect(g);g.connect(c.destination);o.frequency.value=880;g.gain.value=0.12;
+  o.start();setTimeout(function(){o.stop();c.close()},450);
+}catch(e){}}
+var wasReady=false;
+function load(){fetch('/api').then(function(r){return r.json()}).then(function(j){
+  tCube.textContent=j.c.toFixed(1);tTs.textContent=j.s.toFixed(1);tTca.textContent=j.t.toFixed(1);
+  mode.textContent=j.m;
+  pwr.textContent=j.h?'ВКЛ':'выкл';vlv.textContent=j.v?'ОТКРЫТ':'ЗАКРЫТ';
+  wtr.textContent=j.w?'ИДЁТ':'нет';stp.textContent=j.st?'СРАБОТАЛ':'норма';
+  sTca.textContent=j.t.toFixed(1)+'\u00B0C';sTs.textContent=j.s.toFixed(1)+'\u00B0C';
+  sCube.textContent=j.c.toFixed(1)+'\u00B0C';
+  vDot.setAttribute('fill',j.v?'#2e7d32':'#c62828');
+  vTxt.textContent=j.v?'открыт':'закрыт';
+  wLine.setAttribute('stroke',j.w?'#1565c0':'#bbb');
+  wLine2.setAttribute('stroke',j.w?'#1565c0':'#bbb');
+  heatEl.setAttribute('stroke',j.h?'#c62828':'#999');
+  hTxt.textContent=j.h?'нагрев ВКЛ':'нагрев выкл';
+  stopLamp.setAttribute('fill',j.st?'#c62828':'#ccc');
+  banner.style.display=(j.mi==3)?'block':'none';
+  stopb.style.display=j.st?'block':'none';
+  if(j.st)stopb.textContent='СТОП: '+j.r+'  —  нажмите кнопку «Сброс стопа»';
+  if(j.mi==3&&!wasReady)beepFreq();
+  wasReady=(j.mi==3);
+  var ae=document.activeElement;
+  if(!ae||ae.tagName!='INPUT'){
+    i1.value=j.o.rampCubeSp;i2.value=j.o.stabTimeSec;i3.value=j.o.stabTol;
+    i4.value=j.o.bodySp;i5.value=j.o.bodyHyst;i6.value=j.o.stopTcaSp;
+    i7.value=j.o.endCubeSp;i8.value=j.o.waterOn;i9.value=j.o.waterOff;
+  }
+})}
+setInterval(load,1500);load();
+</script></body></html>
+)rawliteral";
+
+void handleRoot() { server.send_P(200, "text/html", INDEX_HTML); }
+
+void handleApi() {
+  String s = "{\"c\":" + String(tCube, 1) + ",\"s\":" + String(tTsarga, 1) +
+             ",\"t\":" + String(tTca, 1) +
+             ",\"mi\":" + String(mode) +
+             ",\"m\":\"" + MODE_NAME[mode] + "\"" +
+             ",\"h\":" + String(heaterOn ? 1 : 0) +
+             ",\"v\":" + String(bodyValveOpen ? 1 : 0) +
+             ",\"w\":" + String(waterOn ? 1 : 0) +
+             ",\"st\":" + String(stopLatch ? 1 : 0) +
+             ",\"r\":\"" + STOP_REASON[stopReason] + "\",\"o\":{";
+  s += "\"rampCubeSp\":" + String(cfg.rampCubeSp, 1);
+  s += ",\"stabTimeSec\":" + String(cfg.stabTimeSec, 0);
+  s += ",\"stabTol\":" + String(cfg.stabTol, 2);
+  s += ",\"bodySp\":" + String(cfg.bodySp, 2);
+  s += ",\"bodyHyst\":" + String(cfg.bodyHyst, 2);
+  s += ",\"stopTcaSp\":" + String(cfg.stopTcaSp, 2);
+  s += ",\"endCubeSp\":" + String(cfg.endCubeSp, 1);
+  s += ",\"waterOn\":" + String(cfg.waterOn, 1);
+  s += ",\"waterOff\":" + String(cfg.waterOff, 1) + "}}";
+  server.send(200, "application/json", s);
+}
+
+void handleCmd() {
+  String d = server.arg("do");
+  if      (d == "ramp")  { stopLatch = false; stopReason = 0; mode = M_RAMP; stabReset(); }
+  else if (d == "stab")  { mode = M_STAB; stabReset(); }
+  else if (d == "heads") { mode = M_HEADS; }
+  else if (d == "body")  { mode = M_BODY; }
+  else if (d == "stop")  { mode = M_STOP; }
+  else if (d == "reset") { stopLatch = false; stopReason = 0; mode = M_STOP; }
+  else if (d == "estop") { triggerStop(3); }
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleSet() {
+  if (server.hasArg("rampCubeSp")) cfg.rampCubeSp  = server.arg("rampCubeSp").toFloat();
+  if (server.hasArg("stabTimeSec"))cfg.stabTimeSec = server.arg("stabTimeSec").toInt();
+  if (server.hasArg("stabTol"))    cfg.stabTol     = server.arg("stabTol").toFloat();
+  if (server.hasArg("bodySp"))     cfg.bodySp      = server.arg("bodySp").toFloat();
+  if (server.hasArg("bodyHyst"))   cfg.bodyHyst    = server.arg("bodyHyst").toFloat();
+  if (server.hasArg("stopTcaSp"))  cfg.stopTcaSp   = server.arg("stopTcaSp").toFloat();
+  if (server.hasArg("endCubeSp"))  cfg.endCubeSp   = server.arg("endCubeSp").toFloat();
+  if (server.hasArg("waterOn"))    cfg.waterOn     = server.arg("waterOn").toFloat();
+  if (server.hasArg("waterOff"))   cfg.waterOff    = server.arg("waterOff").toFloat();
+  cfgSave();
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_HEATER, OUTPUT);  relayWrite(PIN_HEATER, false);
+  pinMode(PIN_STOP, OUTPUT);    relayWrite(PIN_STOP, false);
+  pinMode(PIN_BODYVLV, OUTPUT); relayWrite(PIN_BODYVLV, true);   // клапан закрыт
+  pinMode(PIN_WATER, OUTPUT);   relayWrite(PIN_WATER, false);
+  pinMode(PIN_BUZZER, OUTPUT);  digitalWrite(PIN_BUZZER, LOW);
+
+  EEPROM.begin(128);
+  cfgLoad();
+
+  ds.begin();
+  Serial.println("Порядок датчиков на шине (проверьте!):");
+  for (uint8_t i = 0; i < ds.getDeviceCount(); i++) {
+    DeviceAddress a;
+    if (ds.getAddress(a, i)) {
+      Serial.printf("Индекс %d: ", i);
+      for (uint8_t k = 0; k < 8; k++) Serial.printf("%02X", a[k]);
+      Serial.println();
+    }
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) { delay(300); Serial.print("."); }
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(AP_SSID, AP_PASS);
+    Serial.print("\nAP IP: "); Serial.println(WiFi.softAPIP());
+  } else {
+    Serial.print("\nIP: "); Serial.println(WiFi.localIP());
+  }
+
+  server.on("/", handleRoot);
+  server.on("/api", handleApi);
+  server.on("/cmd", handleCmd);
+  server.on("/set", handleSet);
+  server.begin();
+}
+
+void loop() {
+  server.handleClient();
+  unsigned long now = millis();
+  if (now - tSense >= 1000) { tSense = now; readSensors(); }
+  if (now - tLogic  >= 500) { tLogic = now; logic(); }
+  applyOutputs();
+  buzzerTick();
+}
